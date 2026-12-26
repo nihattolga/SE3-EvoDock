@@ -1,21 +1,3 @@
-#!/usr/bin/env python3
-"""
-Multi-Objective Trajectory Re-Weighting (Affinity + QED + SA).
-
-PILOT-style importance sampling (Chemical Science 2024): re-weight generated
-diffusion trajectories at inference time to jointly optimize predicted binding
-affinity, drug-likeness (QED), and synthetic accessibility (SA) without
-retraining the diffusion backbone.
-
-Each generated ligand is scored on three objectives:
-  1. Affinity: mean predicted pKd across the 5-model EGNN ensemble
-  2. QED: RDKit drug-likeness in [0, 1]
-  3. SA: RDKit synthetic accessibility, normalized to [0, 1] (higher = easier)
-
-Objectives are min-max normalized across the batch, combined with user weights,
-then converted to importance weights via softmax with temperature.
-"""
-
 import os
 import tempfile
 from pathlib import Path
@@ -23,6 +5,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from rdkit import Chem
 from rdkit.Chem import QED as _QED
 from torch_geometric.data import Batch
@@ -36,6 +19,19 @@ try:
     _SA_AVAILABLE = True
 except Exception:
     _SA_AVAILABLE = False
+
+# Matches LIG_ATOM_TYPES = ["C", "N", "O", "S", "F", "Cl", "Br", "I", "P", "C"]
+_ATOMIC_NUM_TO_DIFF_IDX = {
+    6: 0,   # C
+    7: 1,   # N
+    8: 2,   # O
+    16: 3,  # S
+    9: 4,   # F
+    17: 5,  # Cl
+    35: 6,  # Br
+    53: 7,  # I
+    15: 8,  # P
+}
 
 
 def sa_score(mol: Chem.Mol) -> float:
@@ -60,7 +56,7 @@ def qed_score(mol: Chem.Mol) -> float:
 
 
 def _mol_to_complex_pdb(mol: Chem.Mol, protein_pdb: str, out_path: str, ligand_name: str = "LIG") -> bool:
-    """Writes protein + ligand HETATM complex PDB."""
+    """Fallback PDB writer for standalone reweight_sdf usage."""
     try:
         prot_lines = [
             line for line in Path(protein_pdb).read_text().splitlines()
@@ -78,37 +74,149 @@ def _mol_to_complex_pdb(mol: Chem.Mol, protein_pdb: str, out_path: str, ligand_n
         return False
 
 
+def _mols_to_batched_tensors(
+    mols: List[Chem.Mol], device: str
+) -> Tuple[List[int], torch.Tensor, torch.Tensor]:
+    """
+    Extracts heavy-atom 3D coordinates and 10D diffusion logits from RDKit Mols
+    directly in memory. Supports variable heavy-atom counts across sanitized mols.
+    """
+    valid_indices: List[int] = []
+    pos_list: List[torch.Tensor] = []
+    logits_list: List[torch.Tensor] = []
+
+    for idx, mol in enumerate(mols):
+        if mol is None or mol.GetNumConformers() == 0:
+            continue
+        conf = mol.GetConformer()
+        coords = np.asarray(conf.GetPositions(), dtype=np.float32)
+        type_indices = [
+            _ATOMIC_NUM_TO_DIFF_IDX.get(atom.GetAtomicNum(), 9)
+            for atom in mol.GetAtoms()
+        ]
+        # High-confidence logits (~1.0 after softmax) matching build_differentiable_complex_batch
+        one_hot = F.one_hot(torch.tensor(type_indices, dtype=torch.long), num_classes=10).float()
+        logits = one_hot * 20.0
+
+        valid_indices.append(idx)
+        pos_list.append(torch.from_numpy(coords))
+        logits_list.append(logits)
+
+    if not valid_indices:
+        return [], torch.empty((0, 3), device=device), torch.empty((0, 10), device=device)
+
+    return valid_indices, pos_list, logits_list
+
+
 class MultiObjectiveReweighter:
     """
     Importance-reweights generated ligand trajectories using a multi-objective
     score: w_aff * affinity + w_qed * QED + w_sa * SA (each min-max normalized
     across the batch), then softmax with temperature.
+    Uses vectorized in-memory tensor batching when pocket tensors are provided.
     """
 
     def __init__(
         self,
         ensemble_models: List[MultiScaleEGNNScorer],
-        featurizer: CompletePDFeaturizer,
-        protein_pdb: str,
-        pocket_center: Tuple[float, float, float],
+        featurizer: Optional[CompletePDFeaturizer] = None,
+        protein_pdb: Optional[str] = None,
+        pocket_center: Optional[Tuple[float, float, float]] = None,
         device: str = "cpu",
         w_affinity: float = 0.5,
         w_qed: float = 0.25,
         w_sa: float = 0.25,
         temperature: float = 1.0,
+        pocket_x: Optional[torch.Tensor] = None,
+        pocket_pos_world: Optional[torch.Tensor] = None,
+        pocket_res_ids: Optional[torch.Tensor] = None,
+        chunk_size: int = 16,
     ):
         self.models = [m.to(device).eval() for m in ensemble_models]
         self.featurizer = featurizer
         self.protein_pdb = protein_pdb
-        self.pocket_center = tuple(pocket_center)
+        self.pocket_center = tuple(pocket_center) if pocket_center is not None else None
         self.device = device
         self.w_affinity = float(w_affinity)
         self.w_qed = float(w_qed)
         self.w_sa = float(w_sa)
         self.temperature = float(temperature)
+        self.chunk_size = int(chunk_size)
+
+        # Pre-cache pocket tensors in Zero-CoM frame for fast in-memory batching
+        if pocket_x is not None and pocket_pos_world is not None:
+            self.pocket_x = pocket_x.to(device)
+            self.pocket_com = pocket_pos_world.to(device).mean(dim=0, keepdim=True)
+            self.pocket_pos_0 = pocket_pos_world.to(device) - self.pocket_com
+            self.pocket_res_ids = (
+                pocket_res_ids.to(device)
+                if pocket_res_ids is not None
+                else torch.arange(self.pocket_x.size(0), device=device)
+            )
+        else:
+            self.pocket_x = None
+            self.pocket_com = None
+            self.pocket_pos_0 = None
+            self.pocket_res_ids = None
+
+    @torch.no_grad()
+    def _affinity_scores_fast(self, mols: List[Chem.Mol]) -> np.ndarray:
+        """Vectorized GPU/CPU scoring without writing temporary PDB files."""
+        from guided_sample import build_differentiable_complex_batch
+
+        n_total = len(mols)
+        aff_out = np.full(n_total, np.nan, dtype=np.float32)
+        valid_indices, pos_list, logits_list = _mols_to_batched_tensors(mols, self.device)
+        if not valid_indices:
+            return aff_out
+
+        # Group molecules by heavy-atom count so fixed-shape tensor batching works
+        # even if RDKit sanitization dropped disconnected fragments on some samples
+        by_size: Dict[int, List[int]] = {}
+        for list_pos, orig_idx in enumerate(valid_indices):
+            m_atoms = pos_list[list_pos].size(0)
+            by_size.setdefault(m_atoms, []).append(list_pos)
+
+        for num_lig_atoms, group_positions in by_size.items():
+            for start in range(0, len(group_positions), self.chunk_size):
+                sub = group_positions[start : start + self.chunk_size]
+                n_chunk = len(sub)
+
+                lig_pos_world = torch.cat([pos_list[k] for k in sub], dim=0).to(self.device)
+                lig_pos_0 = lig_pos_world - self.pocket_com
+                lig_h_logits = torch.cat([logits_list[k] for k in sub], dim=0).to(self.device)
+
+                batch = build_differentiable_complex_batch(
+                    pocket_x=self.pocket_x,
+                    pocket_pos=self.pocket_pos_0,
+                    pocket_res_ids=self.pocket_res_ids,
+                    lig_h_0_hat=lig_h_logits,
+                    lig_pos_0_hat=lig_pos_0,
+                    num_samples=n_chunk,
+                    num_lig_atoms=num_lig_atoms,
+                )
+
+                preds = []
+                for m in self.models:
+                    t_arg = (
+                        torch.zeros(n_chunk, device=self.device, dtype=torch.long)
+                        if getattr(m, "time_conditioned", False)
+                        else None
+                    )
+                    preds.append(m(batch, t=t_arg)["affinity"])
+
+                mean_aff = torch.stack(preds, dim=0).mean(dim=0).cpu().numpy()
+                for local_i, list_pos in enumerate(sub):
+                    aff_out[valid_indices[list_pos]] = float(mean_aff[local_i])
+
+        return aff_out
 
     @torch.no_grad()
     def _affinity_scores(self, mols: List[Chem.Mol]) -> np.ndarray:
+        if self.pocket_x is not None and self.pocket_pos_0 is not None:
+            return self._affinity_scores_fast(mols)
+
+        # Fallback path when called standalone without pre-extracted pocket tensors
         affs: List[float] = []
         for mol in mols:
             if mol is None:
@@ -204,7 +312,15 @@ def reweight_sdf(
     suppl = Chem.SDMolSupplier(sdf_path, removeHs=True)
     mols = [m for m in suppl if m is not None]
     if not mols:
-        return [], {"affinity": np.array([]), "qed": np.array([]), "sa": np.array([]), "score": np.array([]), "weight": np.array([]), "order": np.array([])}
+        return [], {
+            "affinity": np.array([]),
+            "qed": np.array([]),
+            "sa": np.array([]),
+            "score": np.array([]),
+            "weight": np.array([]),
+            "order": np.array([]),
+        }
+
     reweighter = MultiObjectiveReweighter(
         ensemble_models=ensemble_models,
         featurizer=featurizer,

@@ -32,6 +32,12 @@ from torch_geometric.data import Batch
 
 from egnn_scorer import EnsembleUCBScorer, MultiScaleEGNNScorer
 from featurizers.main import CompletePDFeaturizer
+from guided_sample import (
+    extract_pocket_with_flex,
+    build_differentiable_complex_batch,
+    pocket_residue_ids_from_meta,
+)
+from trajectory_reweighting import _mols_to_batched_tensors
 
 RDLogger.DisableLog("rdApp.*")
 
@@ -313,16 +319,19 @@ def embed_and_dock_candidates(
     work_dir: Path,
 ) -> List[Tuple[Chem.Mol, Path]]:
     """
-    Generates 3D coordinates for candidate molecules, centers them in the target pocket,
-    and minimizes them using GNINA (or RDKit MMFF94 fallback if GNINA is unavailable).
+    Embeds all candidates into one batched SDF (batch_raw.sdf with Cand_Idx), runs a
+    SINGLE GNINA minimization over the batch (`-l batch_raw.sdf --minimize -o
+    batch_docked.sdf`), and reads all minimized poses back at once. Falls back to
+    unminimized embedded poses if GNINA is unavailable or fails.
     """
     has_gnina = shutil.which("gnina") is not None
     docked_results: List[Tuple[Chem.Mol, Path]] = []
 
+    # 1. Embed + pocket-center each candidate (skip failures), tag with Cand_Idx
+    embedded: List[Tuple[int, Chem.Mol]] = []
     for idx, mol in enumerate(mols):
         try:
             mol_h = Chem.AddHs(mol)
-            # Generate 3D conformer if molecule does not already carry 3D coordinates
             if mol_h.GetNumConformers() == 0:
                 params = AllChem.ETKDGv3()
                 params.randomSeed = 42 + idx
@@ -343,28 +352,71 @@ def embed_and_dock_candidates(
                     conf.SetAtomPosition(a_i, (p.x + shift[0], p.y + shift[1], p.z + shift[2]))
 
             mol_heavy = Chem.RemoveHs(mol_h)
-            raw_sdf = work_dir / f"cand_{idx}_raw.sdf"
-            clean_sdf = work_dir / f"cand_{idx}_docked.sdf"
-            Chem.MolToMolFile(mol_heavy, str(raw_sdf))
-
-            if has_gnina:
-                cmd = [
-                    "gnina",
-                    "-r", protein_pdb,
-                    "-l", str(raw_sdf),
-                    "--minimize",
-                    "-o", str(clean_sdf),
-                ]
-                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                suppl = Chem.SDMolSupplier(str(clean_sdf), removeHs=True)
-                docked_mol = next((m for m in suppl if m is not None), None)
-                if docked_mol is not None:
-                    docked_results.append((docked_mol, clean_sdf))
-            else:
-                docked_results.append((mol_heavy, raw_sdf))
+            mol_heavy.SetProp("Cand_Idx", str(idx))
+            embedded.append((idx, mol_heavy))
         except Exception:
             continue
 
+    if not embedded:
+        return docked_results
+
+    if not has_gnina:
+        for idx, mol_heavy in embedded:
+            raw_path = work_dir / f"cand_{idx}_raw.sdf"
+            Chem.MolToMolFile(mol_heavy, str(raw_path))
+            docked_results.append((mol_heavy, raw_path))
+        return docked_results
+
+    # 2. Write one multi-molecule raw SDF (Cand_Idx per record)
+    batch_raw = work_dir / "batch_raw.sdf"
+    writer = Chem.SDWriter(str(batch_raw))
+    for _, mol_heavy in embedded:
+        writer.write(mol_heavy)
+    writer.close()
+
+    # 3. Single GNINA minimization over the whole batch
+    batch_docked = work_dir / "batch_docked.sdf"
+    try:
+        cmd = [
+            "gnina",
+            "-r", protein_pdb,
+            "-l", str(batch_raw),
+            "--minimize",
+            "-o", str(batch_docked),
+        ]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        # GNINA failed/unavailable at runtime: fall back to embedded poses
+        for idx, mol_heavy in embedded:
+            raw_path = work_dir / f"cand_{idx}_raw.sdf"
+            Chem.MolToMolFile(mol_heavy, str(raw_path))
+            docked_results.append((mol_heavy, raw_path))
+        return docked_results
+
+    # 4. Read all minimized poses back and map by Cand_Idx (or positional order)
+    docked_records = [m for m in Chem.SDMolSupplier(str(batch_docked), removeHs=True) if m is not None]
+    docked_by_idx: Dict[int, Chem.Mol] = {}
+    if docked_records and docked_records[0].HasProp("Cand_Idx"):
+        for rec in docked_records:
+            docked_by_idx[int(rec.GetProp("Cand_Idx"))] = rec
+    elif len(docked_records) == len(embedded):
+        # GNINA preserves input order 1:1
+        for (idx, _), rec in zip(embedded, docked_records):
+            docked_by_idx[idx] = rec
+    else:
+        for i, rec in enumerate(docked_records):
+            if i < len(embedded):
+                docked_by_idx[embedded[i][0]] = rec
+
+    # 5. Map back to originals; write per-candidate docked SDFs; fall back to raw
+    for idx, mol_heavy in embedded:
+        docked = docked_by_idx.get(idx)
+        if docked is not None:
+            out_mol, out_path = docked, work_dir / f"cand_{idx}_docked.sdf"
+        else:
+            out_mol, out_path = mol_heavy, work_dir / f"cand_{idx}_raw.sdf"
+        Chem.MolToMolFile(out_mol, str(out_path))
+        docked_results.append((out_mol, out_path))
     return docked_results
 
 
@@ -389,6 +441,170 @@ def build_complex_pdb(protein_pdb: str, ligand_mol: Chem.Mol, out_pdb: Path) -> 
 # 4. MAIN EVOLUTIONARY OPTIMIZATION LOOP
 # ════════════════════════════════════════════════════════════════════════════════
 
+def run_evolution(
+    scorer: EnsembleUCBScorer,
+    protein_pdb: str,
+    pocket_center: Tuple[float, float, float],
+    population: List[Chem.Mol],
+    generations: int,
+    pop_size: int,
+    top_k: int,
+    out_dir: Path,
+    beta_start: float = 0.6,
+    gamma_start: float = 0.4,
+    seed: int = 42,
+) -> Tuple[List[Dict[str, float]], Optional[Path]]:
+    """Runs the evolutionary loop in-process given a loaded scorer (no subprocess)."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rng = random.Random(seed)
+    all_records: List[Dict[str, float]] = []
+    best_sdf: Optional[Path] = None
+
+    print(f"Starting evolution with {len(population)} valid seeds around pocket center {pocket_center}")
+
+    for gen in range(1, generations + 1):
+        # Anneal exploration weights (explore early, exploit later)
+        decay = max(0.1, 1.0 - (gen - 1) / max(1, generations))
+        beta = beta_start * decay
+        gamma = gamma_start * decay
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            docked = embed_and_dock_candidates(population, protein_pdb, pocket_center, tmp_dir)
+
+            # QED filter + in-memory tensor batching (no temp PDBs)
+            pocket_info = extract_pocket_with_flex(protein_pdb, tuple(pocket_center), cutoff=10.0)
+            pocket = pocket_info["data"].to(scorer.device)
+            pocket_res_ids = pocket_residue_ids_from_meta(pocket_info["meta"]).to(scorer.device)
+            pocket_com = pocket.pos.mean(dim=0, keepdim=True)
+            pocket_pos_0 = pocket.pos - pocket_com
+
+            candidate_mols, candidate_qed = [], [], []
+            for dmol, sdf_p in docked:
+                qed_val = float(QED.qed(dmol))
+                if qed_val < 0.35:
+                    continue
+                candidate_mols.append(dmol)
+                candidate_qed.append(qed_val)
+
+            if not candidate_mols:
+                print(f"[Gen {gen}] No valid complexes survived sanitization; keeping previous elites.")
+                continue
+
+            valid_indices, pos_list, logits_list = _mols_to_batched_tensors(candidate_mols, scorer.device)
+            if not valid_indices:
+                print(f"[Gen {gen}] No valid complexes survived sanitization; keeping previous elites.")
+                continue
+
+            by_size: dict = {}
+            for list_pos, orig_idx in enumerate(valid_indices):
+                na = pos_list[list_pos].size(0)
+                by_size.setdefault(na, []).append(list_pos)
+
+            aff_arr = [0.0] * len(candidate_mols)
+            unc_arr = [0.0] * len(candidate_mols)
+            pose_arr = [0.0] * len(candidate_mols)
+            nov_arr = [0.0] * len(candidate_mols)
+            fit_arr = [0.0] * len(candidate_mols)
+
+            for num_lig_atoms, group in by_size.items():
+                for start in range(0, len(group), 16):
+                    sub = group[start : start + 16]
+                    n_chunk = len(sub)
+                    lig_pos_world = torch.cat([pos_list[k] for k in sub], dim=0).to(scorer.device)
+                    lig_pos_0 = lig_pos_world - pocket_com
+                    lig_h_logits = torch.cat([logits_list[k] for k in sub], dim=0).to(scorer.device)
+                    batch = build_differentiable_complex_batch(
+                        pocket_x=pocket.x,
+                        pocket_pos=pocket_pos_0,
+                        pocket_res_ids=pocket_res_ids,
+                        lig_h_0_hat=lig_h_logits,
+                        lig_pos_0_hat=lig_pos_0,
+                        num_samples=n_chunk,
+                        num_lig_atoms=num_lig_atoms,
+                    )
+                    sc = scorer.score_candidates(batch, beta=beta, gamma=gamma)
+                    for local_i, list_pos in enumerate(sub):
+                        ci = valid_indices[list_pos]
+                        aff_arr[ci] = float(sc["affinity_mean"][local_i])
+                        unc_arr[ci] = float(sc["uncertainty_std"][local_i])
+                        pose_arr[ci] = float(sc["pose_confidence"][local_i])
+                        nov_arr[ci] = float(sc["novelty"][local_i])
+                        fit_arr[ci] = float(sc["fitness"][local_i])
+
+            valid_mols = [candidate_mols[i] for i in valid_indices]
+            qed_scores = [candidate_qed[i] for i in valid_indices]
+
+            scores = {
+                "fitness": torch.tensor([fit_arr[i] for i in valid_indices], dtype=torch.float32),
+                "affinity_mean": torch.tensor([aff_arr[i] for i in valid_indices], dtype=torch.float32),
+                "uncertainty_std": torch.tensor([unc_arr[i] for i in valid_indices], dtype=torch.float32),
+                "pose_confidence": torch.tensor([pose_arr[i] for i in valid_indices], dtype=torch.float32),
+                "novelty": torch.tensor([nov_arr[i] for i in valid_indices], dtype=torch.float32),
+            }
+
+            # Combine UCB fitness with QED drug-likeness bonus
+            total_fitness = scores["fitness"].cpu() + 1.5 * torch.tensor(qed_scores)
+            ranked_idx = torch.argsort(total_fitness, descending=True).tolist()
+
+            elites: List[Chem.Mol] = []
+            for rank, i in enumerate(ranked_idx):
+                smi = Chem.MolToSmiles(valid_mols[i])
+                rec = {
+                    "generation": gen,
+                    "rank": rank + 1,
+                    "smiles": smi,
+                    "fitness": round(float(total_fitness[i]), 4),
+                    "pred_pKd": round(float(scores["affinity_mean"][i]), 3),
+                    "uncertainty": round(float(scores["uncertainty_std"][i]), 3),
+                    "pose_conf": round(float(scores["pose_confidence"][i]), 3),
+                    "novelty": round(float(scores["novelty"][i]), 3),
+                    "qed": round(qed_scores[i], 3),
+                }
+                all_records.append(rec)
+
+                if rank < top_k:
+                    elites.append(valid_mols[i])
+                # Save top 3 3D poses per generation
+                if rank < 3:
+                    Chem.MolToMolFile(valid_mols[i], str(out_dir / f"gen{gen:02d}_top{rank+1}.sdf"))
+
+            best = all_records[-len(ranked_idx)]
+            print(
+                f"[Gen {gen:02d}/{generations:02d}] Valid={len(valid_mols)} | "
+                f"Best Fitness={best['fitness']:.3f} (pKd={best['pred_pKd']:.2f}, "
+                f"Unc={best['uncertainty']:.2f}, Nov={best['novelty']:.2f}, QED={best['qed']:.2f}) | "
+                f"SMILES={best['smiles']}"
+            )
+
+            # Breed next generation from elites via mutation & crossover
+            seen_smiles = {Chem.MolToSmiles(m) for m in elites}
+            next_pop = list(elites)
+            attempts = 0
+            while len(next_pop) < pop_size and attempts < pop_size * 10:
+                attempts += 1
+                if len(elites) >= 2 and rng.random() < 0.35:
+                    p1, p2 = rng.sample(elites, 2)
+                    child = crossover_molecules(p1, p2, rng)
+                else:
+                    parent = rng.choice(elites)
+                    child = mutate_molecule(parent, rng)
+
+                if child is not None:
+                    c_smi = Chem.MolToSmiles(child)
+                    if c_smi not in seen_smiles:
+                        seen_smiles.add(c_smi)
+                        next_pop.append(child)
+
+            population = next_pop
+            best_sdf = out_dir / f"gen{gen:02d}_top1.sdf"
+
+    pd.DataFrame(all_records).to_csv(out_dir / "evolution_history.csv", index=False)
+    print(f"\nEvolution complete! Saved top 3D poses and history to {out_dir}/")
+    return all_records, best_sdf
+
+
 def main():
     parser = argparse.ArgumentParser(description="Evolutionary Ligand Optimization with Ensemble EGNN")
     parser.add_argument("--protein", type=str, required=True, help="Target receptor PDB path")
@@ -407,7 +623,6 @@ def main():
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    rng = random.Random(42)
 
     scorer = load_ensemble_scorer(args.bundle, args.device)
     featurizer = CompletePDFeaturizer(pocket_cutoff=10.0, edge_cutoff=5.5, minimal_features=True)
@@ -440,97 +655,18 @@ def main():
     if pocket_center is None:
         raise ValueError("Provide --pocket-center x y z when initializing from SMILES without 3D SDF.")
 
-    print(f"Starting evolution with {len(population)} valid seeds around pocket center {pocket_center}")
-    all_records = []
-
-    for gen in range(1, args.generations + 1):
-        # Anneal exploration weights (explore early, exploit later)
-        decay = max(0.1, 1.0 - (gen - 1) / max(1, args.generations))
-        beta = args.beta_start * decay
-        gamma = args.gamma_start * decay
-
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_dir = Path(tmp)
-            docked = embed_and_dock_candidates(population, args.protein, pocket_center, tmp_dir)
-
-            graphs, valid_mols, qed_scores, sdf_paths = [], [], [], []
-            for idx, (dmol, sdf_p) in enumerate(docked):
-                qed_val = float(QED.qed(dmol))
-                if qed_val < 0.35:  # Filter out greasy/non-drug-like molecules
-                    continue
-                complex_pdb = build_complex_pdb(args.protein, dmol, tmp_dir / f"complex_{idx}.pdb")
-                g = featurizer.featurize_pair(str(complex_pdb), ligand_name="LIG", source_pdb=f"gen{gen}_{idx}")
-                if g is not None:
-                    graphs.append(g)
-                    valid_mols.append(dmol)
-                    qed_scores.append(qed_val)
-                    sdf_paths.append(sdf_p)
-
-            if not graphs:
-                print(f"[Gen {gen}] No valid complexes survived sanitization; keeping previous elites.")
-                continue
-
-            # Score all candidates in batches with the 5-model EGNN ensemble
-            batch = Batch.from_data_list(graphs)
-            scores = scorer.score_candidates(batch, beta=beta, gamma=gamma)
-
-            # Combine UCB fitness with QED drug-likeness bonus
-            total_fitness = scores["fitness"].cpu() + 1.5 * torch.tensor(qed_scores)
-            ranked_idx = torch.argsort(total_fitness, descending=True).tolist()
-
-            elites: List[Chem.Mol] = []
-            for rank, i in enumerate(ranked_idx):
-                smi = Chem.MolToSmiles(valid_mols[i])
-                rec = {
-                    "generation": gen,
-                    "rank": rank + 1,
-                    "smiles": smi,
-                    "fitness": round(float(total_fitness[i]), 4),
-                    "pred_pKd": round(float(scores["affinity_mean"][i]), 3),
-                    "uncertainty": round(float(scores["uncertainty_std"][i]), 3),
-                    "pose_conf": round(float(scores["pose_confidence"][i]), 3),
-                    "novelty": round(float(scores["novelty"][i]), 3),
-                    "qed": round(qed_scores[i], 3),
-                }
-                all_records.append(rec)
-
-                if rank < args.top_k:
-                    elites.append(valid_mols[i])
-                # Save top 3 3D poses per generation
-                if rank < 3:
-                    Chem.MolToMolFile(valid_mols[i], str(out_dir / f"gen{gen:02d}_top{rank+1}.sdf"))
-
-            best = all_records[-len(ranked_idx)]
-            print(
-                f"[Gen {gen:02d}/{args.generations:02d}] Valid={len(valid_mols)} | "
-                f"Best Fitness={best['fitness']:.3f} (pKd={best['pred_pKd']:.2f}, "
-                f"Unc={best['uncertainty']:.2f}, Nov={best['novelty']:.2f}, QED={best['qed']:.2f}) | "
-                f"SMILES={best['smiles']}"
-            )
-
-            # Breed next generation from elites via mutation & crossover
-            seen_smiles = {Chem.MolToSmiles(m) for m in elites}
-            next_pop = list(elites)
-            attempts = 0
-            while len(next_pop) < args.pop_size and attempts < args.pop_size * 10:
-                attempts += 1
-                if len(elites) >= 2 and rng.random() < 0.35:
-                    p1, p2 = rng.sample(elites, 2)
-                    child = crossover_molecules(p1, p2, rng)
-                else:
-                    parent = rng.choice(elites)
-                    child = mutate_molecule(parent, rng)
-
-                if child is not None:
-                    c_smi = Chem.MolToSmiles(child)
-                    if c_smi not in seen_smiles:
-                        seen_smiles.add(c_smi)
-                        next_pop.append(child)
-
-            population = next_pop
-
-    pd.DataFrame(all_records).to_csv(out_dir / "evolution_history.csv", index=False)
-    print(f"\nEvolution complete! Saved top 3D poses and history to {out_dir}/")
+    run_evolution(
+        scorer=scorer,
+        protein_pdb=args.protein,
+        pocket_center=pocket_center,
+        population=population,
+        generations=args.generations,
+        pop_size=args.pop_size,
+        top_k=args.top_k,
+        out_dir=out_dir,
+        beta_start=args.beta_start,
+        gamma_start=args.gamma_start,
+    )
 
 
 if __name__ == "__main__":
