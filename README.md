@@ -1,4 +1,4 @@
-# EquiPocket-Diff: Multi-Scale SE(3)-Equivariant Diffusion & Ensemble Scoring for Multi-Pocket De Novo Drug Design
+# Multi-Scale SE(3)-Equivariant Diffusion & Ensemble Scoring for Multi-Pocket De Novo Drug Design
 
 An end-to-end geometric deep learning pipeline for structure-based drug design (SBDD).
 
