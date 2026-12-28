@@ -184,7 +184,7 @@ python evolve_ligands.py \
 ## TODO
 
 - [ ] Cloud GPU Scaling (DDP) for multi-GPU training
-- [ ] Epistemic Uncertainty-Driven Active Learning Loop
+- [ ] Uncertainty-Driven Active Learning Loop
 
 ---
 
